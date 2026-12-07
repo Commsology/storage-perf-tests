@@ -1,0 +1,39 @@
+# SSH keys
+ssh-keys/
+
+# Cluster provisioning env (account-specific data)
+provision/cluster.env
+
+# Test results and reports (run-specific, large)
+results/
+reports/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# macOS
+.DS_Store
+
+# Editor
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Claude Code
+.claude/
+
+# Git worktrees
+.worktrees/
+
+# Local credentials and large local binaries — never commit
+.env
+virtctl
+virtctl-*
+
+
+# NRT
+nrt.md
