@@ -65,7 +65,7 @@ This guide reflects what has been **measured on this suite's reference cluster**
 
 What this guide **does not** cover:
 
-- Multi-zone (regional) ROKS clusters — not yet measured end-to-end
+- Multi-zone (regional) ROKS clusters beyond one ranking comparison. In February 2026 the ranking run (7 pools × 3 tests, medium VM, 150 Gi PVC, 60 s each, default `balanced` profile, ODF 4.19.10) was made on a 3-zone cluster in us-south (run `perf-20260228-164717`) and on a single-zone cluster in eu-de (run `perf-20260227-203655`). On four of the five RBD pools, write IOPS were 10 to 19 percent lower on the multi-zone cluster, and write p99 latency was higher by 27 to 182 percent on six of the seven pools; read IOPS were about the same on most pools. The `rep3-virt` pool lacked one test result and is left out of those ranges. See [Compare ODF on multi-zone, single-zone and compact clusters](../odf-cluster-comparison.md). No tune-sweep, scale-test, queue-depth ladder or density run, and no `performance`, `big-osd` or `osd_memory_target` result, exists for multi-zone, so every number in the staircase below comes from the single-zone reference cluster
 - VSI-backed ODF clusters — only bare metal measured here
 - CephFS performance tuning — architecture notes only, no paired numbers
 - Per-VM I/O patterns outside the random small-block + sequential bandwidth mix
@@ -273,19 +273,18 @@ spec:
   domain:
     ioThreadsPolicy: auto
     devices:
+      blockMultiQueue: true
       disks:
         - name: data
-          dedicatedIOThread: true
           disk:
             bus: virtio
-            blockMultiQueue: true
 ```
 
 If you create VMs through this suite, this is already the default since `fa061be`. Verify with:
 
 ```bash
 oc get vm <name> -o jsonpath='{.spec.template.spec.domain.ioThreadsPolicy}'
-oc get vm <name> -o jsonpath='{.spec.template.spec.domain.devices.disks[?(@.name=="data")].dedicatedIOThread}'
+oc get vm <name> -o jsonpath='{.spec.template.spec.domain.devices.blockMultiQueue}'
 ```
 
 Measured at 32 VMs × QD=32, mixed-70-30, uncapped on three different bases:
@@ -354,7 +353,7 @@ These would each be a single tune-sweep run away — if a particular gap matters
 
 - **`lean` profile (1 vCPU / 2 GiB per OSD)** — never measured. Don't use for VM workloads on hardware that can support more.
 - **`performance` without iothreads** — only `performance + iothreads` was measured (254k IOPS / 58.5 ms write p99). No paired pre-iothreads measurement exists, so the iothreads delta at this rung is inferred from absolute numbers, not measured directly.
-- **Anything on multi-zone / regional ROKS, VSI-backed ODF, or CephFS** — see the gap list further down.
+- **The staircase on multi-zone / regional ROKS, anything on VSI-backed ODF, or CephFS at scale** — see the gap list further down. Multi-zone has a ranking comparison against single-zone, but no tuning runs.
 
 ---
 
@@ -368,7 +367,7 @@ Lookup tables for every knob the staircase touches, plus the things to avoid. Us
 | 2 | If creating custom RBD pools | n/a | Match: `imageFeatures: layering,deep-flatten,exclusive-lock,object-map,fast-diff`, `mapOptions: krbd:rxbounce`, `targetSizeRatio: 0.1`, `deviceClass: ssd` | Without `exclusive-lock` write caching is disabled (multi-× write penalty); without `rxbounce` guest OS sees CRC errors | StorageClass parameters are immutable — get them right at creation |
 | 3 | `StorageCluster.spec.resourceProfile` | `balanced` (2 vCPU / 5 GiB per OSD) | **`performance`** (4 vCPU / 8 GiB per OSD) when the cluster has the headroom | rep3-virt 5 ms write-p99 ceiling: 32 → 48 VMs (+50%) | OSD CPU/memory commitment doubles |
 | 4 | Pool replication | n/a | **rep3 for prod**, rep2 if your workload tolerates reduced fault domain, **rep1 is benchmarking only** | rep3→rep2: +25% density at balanced. rep2→rep1: +60% more (no redundancy) | Lower replication = fewer surviving copies on node failure |
-| 5 | KubeVirt VM template | (suite already sets it) | `ioThreadsPolicy: auto`, `dedicatedIOThread: true`, `blockMultiQueue: true` on the VM disk | Write p99 −25%, read p99 −53%, IOPS +2% on rep3-virt big-osd | None observed — clean win, merged as default |
+| 5 | KubeVirt VM template | (suite already sets it) | `ioThreadsPolicy: auto` and `devices.blockMultiQueue: true` | Write p99 −25%, read p99 −53%, IOPS +2% on rep3-virt big-osd | None observed — clean win, merged as default |
 | 6 | `failureDomain` | Set by ocs-operator from cluster topology (usually `rack` on ROKS) | **Don't override per-pool.** Match the cluster-level value | Mismatched pool-level domains cause CRUSH PG distribution skew | Custom EC pools may not fit if cluster has too few failure domains |
 | 7 | `osd_memory_target` | Reef default 4 GiB regardless of resource limits | Raise to 20 G via `cephConfig.osd.osd_memory_target` whenever workload hits c≥32, even without raising the OSD pod resource limit | The cgroup-ratio auto-scaling is **not active** on ROKS — request alone does not increase the BlueStore cache. Standalone (Step 2b) halves write p99 at saturation; paired with `big-osd` (Step 3) it also keeps tail latency low under +CPU. Note: Rook may silently skip propagating this key — the wrappers push it via `ceph config set` directly as a workaround | Without this, the BlueStore cache stays at 4 GiB regardless of pod resources or working-set size |
 
@@ -468,12 +467,11 @@ spec:
   domain:
     ioThreadsPolicy: auto
     devices:
+      blockMultiQueue: true
       disks:
         - name: data
-          dedicatedIOThread: true
           disk:
             bus: virtio
-            blockMultiQueue: true
 ```
 
 This decouples the data-disk virtio submission ring from the rest of the VM's emulator thread and lets multi-vCPU guests issue I/O in parallel queues.
@@ -599,7 +597,7 @@ Being explicit about gaps so you can plan your own validation:
 
 | Area | Status | Where to look |
 |---|---|---|
-| Multi-zone / regional ROKS topology | Suite supports it (auto-detects via `detect_cluster_zones()`), but no end-to-end perf comparison published | Run `./run-all.sh --rank` on the regional cluster and compare to the single-zone ranking |
+| Multi-zone / regional ROKS topology | Ranking comparison against single-zone published (February 2026, ODF 4.19.10, default profile): [Compare ODF on multi-zone, single-zone and compact clusters](../odf-cluster-comparison.md). Not measured on multi-zone: tune-sweep, scale test, queue-depth ladder, the `performance` and `big-osd` profiles, `osd_memory_target`, and ODF 4.20 | Run `./09-run-tune-sweep.sh` and `./run-all.sh --scale-test` on the regional cluster and compare to the single-zone results in this guide |
 | VSI-backed ODF | Suite handles VSI auto-detection; performance not characterised at depth in current writeups | Same — `--rank` mode plus a scale test |
 | CephFS at production scale | Architectural notes only (MDS overhead + file-on-fs indirection in KubeVirt) | The suite tests it; reports are in `results/<run>/cephfs-rep3/` |
 | C-state / NIC ring tuning on ROKS | A +63% sequential-read gain was measured on the self-managed `szocp` cluster. It was not tried on ROKS. | Run the experiment on a self-managed cluster |
@@ -649,7 +647,7 @@ Already in `vm-templates/vm-template.yaml` since `fa061be`. To verify on your ow
 
 ```bash
 oc get vm <name> -o jsonpath='{.spec.template.spec.domain.ioThreadsPolicy}'   # → auto
-oc get vm <name> -o jsonpath='{.spec.template.spec.domain.devices.disks[?(@.name=="data")].dedicatedIOThread}'  # → true
+oc get vm <name> -o jsonpath='{.spec.template.spec.domain.devices.blockMultiQueue}'  # → true
 ```
 
 ---
