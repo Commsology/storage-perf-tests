@@ -40,8 +40,8 @@ SCALE_LATENCY_SLA_CLI=""
 PARALLEL_POOLS=1
 RESUME_RUN_ID=""
 DRY_RUN=false
-FILTER_PATTERN=""
-EXCLUDE_PATTERN=""
+FILTER_PATTERNS=()
+EXCLUDE_PATTERNS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -58,8 +58,8 @@ while [[ $# -gt 0 ]]; do
       ;;
     --resume)   RESUME_RUN_ID="$2"; shift 2 ;;
     --dry-run)  DRY_RUN=true; shift ;;
-    --filter)   FILTER_PATTERN="$2"; shift 2 ;;
-    --exclude)  EXCLUDE_PATTERN="$2"; shift 2 ;;
+    --filter)   [[ -n "$2" ]] && FILTER_PATTERNS+=("$2"); shift 2 ;;
+    --exclude)  [[ -n "$2" ]] && EXCLUDE_PATTERNS+=("$2"); shift 2 ;;
     --extra-sc) EXTRA_STORAGE_CLASSES+=("$2"); shift 2 ;;
     --scale-test)    SCALE_TEST_MODE=true; shift ;;
     --qd-sweep)      QD_SWEEP_MODE=true; shift ;;
@@ -87,8 +87,8 @@ while [[ $# -gt 0 ]]; do
       echo "  --parallel [N]       Run pools in parallel (auto-scale to cluster capacity, or specify N)"
       echo "  --resume <id>        Resume an interrupted run, skipping completed tests"
       echo "  --dry-run            Preview test matrix without creating any resources"
-      echo "  --filter <pat>       Only run tests matching pattern (pool:size:pvc:conc:profile:bs, * = wildcard)"
-      echo "  --exclude <pat>      Skip tests matching pattern (same format as --filter)"
+      echo "  --filter <pat>       Only run tests matching pattern (pool:size:pvc:conc:profile:bs, * = wildcard; repeatable)"
+      echo "  --exclude <pat>      Skip tests matching pattern (same format as --filter; repeatable)"
       echo "  --extra-sc <sc>      Include a pre-existing StorageClass in the test matrix (repeatable)"
       exit 0
       ;;
@@ -1106,12 +1106,23 @@ matches_pattern() {
   return 0
 }
 
+# True if the key matches any of the patterns that follow it.
+matches_any_pattern() {
+  local key="$1" pattern
+  shift
+  for pattern in "$@"; do
+    matches_pattern "${key}" "${pattern}" && return 0
+  done
+  return 1
+}
+
+# A test runs if it matches any --filter (or none was given) and no --exclude.
 should_run_test() {
   local key="$1"
-  if [[ -n "${FILTER_PATTERN}" ]] && ! matches_pattern "${key}" "${FILTER_PATTERN}"; then
+  if [[ ${#FILTER_PATTERNS[@]} -gt 0 ]] && ! matches_any_pattern "${key}" "${FILTER_PATTERNS[@]}"; then
     return 1
   fi
-  if [[ -n "${EXCLUDE_PATTERN}" ]] && matches_pattern "${key}" "${EXCLUDE_PATTERN}"; then
+  if [[ ${#EXCLUDE_PATTERNS[@]} -gt 0 ]] && matches_any_pattern "${key}" "${EXCLUDE_PATTERNS[@]}"; then
     return 1
   fi
   return 0
@@ -1154,6 +1165,14 @@ total_tests=$(( pool_test_count * ${#ALL_POOLS[@]} ))
 log_info "Total test permutations: ${total_tests}"
 
 # ---------------------------------------------------------------------------
+# fio job sections in a profile. They run one after another (stonewall), each
+# for FIO_RUNTIME + FIO_RAMP_TIME.
+# ---------------------------------------------------------------------------
+count_job_sections() {
+  grep '^\[' "${SCRIPT_DIR}/fio-profiles/$1.fio" | grep -vc '^\[global\]'
+}
+
+# ---------------------------------------------------------------------------
 # Dry-run mode — preview the test matrix and exit
 # ---------------------------------------------------------------------------
 if [[ "${DRY_RUN}" == true ]]; then
@@ -1183,7 +1202,12 @@ if [[ "${DRY_RUN}" == true ]]; then
   # Count groups and permutations
   group_count=0
   test_count=0
+  section_count=0
   filter_skipped=0
+  declare -A job_sections=()
+  for profile in "${FIO_PROFILES[@]}"; do
+    job_sections["${profile}"]=$(count_job_sections "${profile}")
+  done
   for pool_name in "${ALL_POOLS[@]}"; do
     for vm_def in "${VM_SIZES[@]}"; do
       IFS=':' read -r size_label _ _ <<< "${vm_def}"
@@ -1195,6 +1219,7 @@ if [[ "${DRY_RUN}" == true ]]; then
               key="${pool_name}:${size_label}:${pvc_size}:${conc}:${profile}:native"
               if should_run_test "${key}"; then
                 ((test_count += 1))
+                ((section_count += job_sections[${profile}]))
                 group_has_tests=true
               else
                 ((filter_skipped += 1))
@@ -1213,6 +1238,7 @@ if [[ "${DRY_RUN}" == true ]]; then
                 key="${pool_name}:${size_label}:${pvc_size}:${conc}:${profile}:${bs}"
                 if should_run_test "${key}"; then
                   ((test_count += 1))
+                  ((section_count += job_sections[${profile}]))
                   group_has_tests=true
                 else
                   ((filter_skipped += 1))
@@ -1243,7 +1269,8 @@ if [[ "${DRY_RUN}" == true ]]; then
     log_info "Max total PVC:       $(( max_pvc_storage_gi * PARALLEL_POOLS ))Gi (worst case)"
   fi
   log_info ""
-  log_info "Estimated runtime:   ~$(( test_count * (FIO_RUNTIME + FIO_RAMP_TIME + 60) ))s / ~$(( test_count * (FIO_RUNTIME + FIO_RAMP_TIME + 60) / 60 ))min (${FIO_RUNTIME}s runtime + ${FIO_RAMP_TIME}s ramp + ~60s overhead per test)"
+  estimate_s=$(( section_count * (FIO_RUNTIME + FIO_RAMP_TIME) + test_count * 60 ))
+  log_info "Estimated runtime:   ~${estimate_s}s / ~$(( estimate_s / 60 ))min (${section_count} fio job sections of ${FIO_RUNTIME}s runtime + ${FIO_RAMP_TIME}s ramp, plus ~60s overhead per test)"
   log_info ""
   log_info "No resources will be created (dry run)."
   exit 0
